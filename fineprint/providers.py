@@ -60,7 +60,8 @@ _DIRECT_LABS = {
 }
 
 # Subscription routes and the lab whose catalogue and model names each one uses.
-PLAN_LABS = {"claude_plan": "anthropic", "codex_plan": "openai", "antigravity_plan": "google"}
+PLAN_LABS = {"claude_plan": "anthropic", "codex_plan": "openai", "antigravity_plan": "google",
+             "grok_plan": "xai"}
 
 
 def route_for(model: dict, direct: bool = False) -> str:
@@ -80,6 +81,9 @@ def route_for(model: dict, direct: bool = False) -> str:
     # signed in fails each call with "authentication required" instead of falling back.
     if brand == "google" and shutil.which("agy"):
         return "antigravity_plan"
+    # shortcut: as with agy, only the binary is checked; a grok never signed in fails each call.
+    if brand == "xai" and shutil.which("grok"):
+        return "grok_plan"
     env = _DIRECT_LABS.get(brand, (None, None))[0]
     return model["brand"] if env and os.environ.get(env, "").strip() else "openrouter"
 
@@ -272,6 +276,28 @@ def _call_antigravity_plan(model: dict, user: str):
     return _envelopes(out["structured_output"]), usage, latency
 
 
+def _call_grok_plan(model: dict, user: str):
+    """One extraction on a Grok subscription through ``grok -p`` (Grok Build, formerly Cursor's CLI),
+    signed in with ``grok login``. grok has no schema flag and documents no JSON output fields, so the
+    answer is plain text parsed like the prompt-only fallback. Built from the Grok Build docs,
+    untested against a live login."""
+    # shortcut: the prompt rides in argv (Linux caps one argument at 128 KB), as with agy.
+    prompt = SYSTEM + "\n\n" + user + "\n\n" + _SCHEMA_HINT
+    # An API key in the environment could bill the key instead of the plan.
+    env = {k: v for k, v in os.environ.items() if k != "XAI_API_KEY"}
+    with tempfile.TemporaryDirectory() as tmp:
+        args = ["grok", "-p", prompt, "--output-format", "plain", "-m", _api_model(model, "grok_plan"),
+                "--cwd", tmp, "--sandbox", "read-only", "--permission-mode", "dontAsk", "--no-auto-update"]
+        t = time.time()
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=360, env=env)
+        latency = time.time() - t
+    if proc.returncode:
+        raise RuntimeError(f"grok plan: {proc.stderr.strip()[:500]}")
+    # shortcut: plain output carries no token counts, so usage is zero and the board shows no cost;
+    # read them from --output-format json once its fields are documented.
+    return _envelopes(_extract_json(proc.stdout)), {"in": 0, "out": 0, "reasoning": 0}, latency
+
+
 def _envelopes(data: dict) -> list:
     fields = [FieldEnvelope(**{k: f.get(k) for k in _FIELD_KEYS}) for f in data.get("fields", [])]
     if not fields:
@@ -280,7 +306,7 @@ def _envelopes(data: dict) -> list:
 
 
 _PLAN_CALLS = {"claude_plan": _call_claude_plan, "codex_plan": _call_codex_plan,
-               "antigravity_plan": _call_antigravity_plan}
+               "antigravity_plan": _call_antigravity_plan, "grok_plan": _call_grok_plan}
 
 
 def call(model: dict, user: str, direct: bool = False):

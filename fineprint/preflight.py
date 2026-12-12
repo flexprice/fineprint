@@ -28,6 +28,8 @@ _CATALOGUE = {
 def _ids(route: str) -> set[str] | None:
     """Model ids a route serves. None means we could not ask (no key / endpoint unreachable) —
     reported as UNKNOWN rather than silently treated as 'model missing'."""
+    if route not in _CATALOGUE:
+        return None
     url, env = _CATALOGUE[route]
     key = os.environ.get(env, "").strip()
     req = urllib.request.Request(url)

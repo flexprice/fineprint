@@ -187,6 +187,7 @@ def test_direct_prefers_a_signed_in_subscription_over_the_labs_key(monkeypatch, 
     assert P.route_for(_m("anthropic", "anthropic/claude-fable-5.1"), direct=True) == "claude_plan"
     assert P.route_for(_m("openai", "openai/gpt-5.5"), direct=True) == "codex_plan"
     assert P.route_for(_m("google", "google/gemini-3.5-flash"), direct=True) == "antigravity_plan"
+    assert P.route_for(_m("xai", "x-ai/grok-4.5"), direct=True) == "grok_plan"
     assert P.route_for(_m("anthropic", "anthropic/claude-fable-5.1")) == "openrouter"
 
 
@@ -405,3 +406,23 @@ def test_antigravity_plan_raises_the_clis_own_error(monkeypatch):
     _fake_cli(monkeypatch, json.dumps({"status": "ERROR", "error": "authentication required"}), returncode=1)
     with pytest.raises(RuntimeError, match="authentication required"):
         P._call_antigravity_plan(_m("google", "google/gemini-3.5-flash"), "USER")
+
+
+def test_grok_plan_asks_for_json_in_the_prompt_and_reads_it_back(monkeypatch):
+    monkeypatch.setenv("XAI_API_KEY", "xai-k")
+    seen = _fake_cli(monkeypatch, "```json\n" + json.dumps(_ENVELOPE) + "\n```")
+
+    fields, usage, _ = P._call_grok_plan(_m("xai", "x-ai/grok-4.5"), "USER")
+
+    assert [(f.field, f.value) for f in fields] == [("currency", "USD")]
+    assert usage == {"in": 0, "out": 0, "reasoning": 0}
+    assert _flag(seen["args"], "-p") == P.SYSTEM + "\n\nUSER\n\n" + P._SCHEMA_HINT
+    assert _flag(seen["args"], "-m") == "grok-4.5"
+    assert _flag(seen["args"], "--sandbox") == "read-only"
+    assert "XAI_API_KEY" not in seen["env"]
+
+
+def test_grok_plan_raises_the_clis_own_error(monkeypatch):
+    _fake_cli(monkeypatch, "", returncode=1)
+    with pytest.raises(RuntimeError, match="cli stderr"):
+        P._call_grok_plan(_m("xai", "x-ai/grok-4.5"), "USER")
