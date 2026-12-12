@@ -149,6 +149,14 @@ def test_call_falls_through_when_first_attempt_errors(mock_client):
 _ALL_KEYS = {"OPENAI_API_KEY": "sk-o", "ANTHROPIC_API_KEY": "sk-a", "GEMINI_API_KEY": "sk-g"}
 
 
+@pytest.fixture(autouse=True)
+def _no_signed_in_plans(monkeypatch, tmp_path):
+    """Routing must not depend on which subscription CLIs the test machine has signed in."""
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(P.shutil, "which", lambda _: None)
+
+
 def _m(brand, orid):
     return {"id": orid.split("/", 1)[1], "brand": brand, "provider": "openrouter", "openrouter_id": orid}
 
@@ -164,12 +172,20 @@ def test_default_route_is_openrouter_even_with_every_direct_key_present(monkeypa
 def test_direct_opt_in_routes_first_party_to_their_own_api(monkeypatch):
     for k, v in _ALL_KEYS.items():
         monkeypatch.setenv(k, v)
-    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     assert P.route_for(_m("openai", "openai/gpt-5.5"), direct=True) == "openai"
     assert P.route_for(_m("anthropic", "anthropic/claude-fable-5.1"), direct=True) == "anthropic"
     assert P.route_for(_m("google", "google/gemini-3.5-flash"), direct=True) == "google"
+
+
+def test_direct_prefers_a_signed_in_subscription_over_the_labs_key(monkeypatch, tmp_path):
+    for k, v in _ALL_KEYS.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(P.shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+    assert P.route_for(_m("openai", "openai/gpt-5.5"), direct=True) == "openai"  # codex not logged in
+    (tmp_path / "auth.json").write_text("{}")
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat")
     assert P.route_for(_m("anthropic", "anthropic/claude-fable-5.1"), direct=True) == "claude_plan"
+    assert P.route_for(_m("openai", "openai/gpt-5.5"), direct=True) == "codex_plan"
     assert P.route_for(_m("anthropic", "anthropic/claude-fable-5.1")) == "openrouter"
 
 

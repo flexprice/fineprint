@@ -125,12 +125,15 @@ python -m fineprint.eval qwen/qwen3.8-max --runs 3  # override runs/contract
 python -m fineprint.eval moonshotai/kimi-k3 --dump  # + write the per-field audit trail
 ```
 
-**Claude on your own Claude Pro/Max plan** (no OpenRouter spend; needs the `claude` CLI):
+**On your own subscription** (no OpenRouter spend; `--direct` picks the lab's CLI once signed in):
 
 ```bash
-claude setup-token                                  # put the token in .env as CLAUDE_CODE_OAUTH_TOKEN
+claude setup-token        # Claude Pro/Max: put the token in .env as CLAUDE_CODE_OAUTH_TOKEN
+codex login               # ChatGPT Plus/Pro (Codex CLI)
 python -m fineprint.eval claude-sonnet-5 --direct --no-publish
 ```
+
+The Codex route is built from its docs and not yet run against a live login.
 
 **Run the whole curated catalog, or the web app:**
 

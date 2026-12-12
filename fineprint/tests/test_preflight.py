@@ -25,6 +25,7 @@ def test_checks_the_id_that_will_actually_go_on_the_wire_per_route(monkeypatch):
     """Direct routing sends the bare name, OpenRouter sends the slug — preflight must check
     whichever one this run will really send, not a fixed choice."""
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-a")
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     # Anthropic's real catalogue hyphenates the version; OpenRouter's dots it.
     monkeypatch.setattr(PF, "_ids", lambda route: {"claude-fable-5-1"})
     m = _m("claude-fable-5.1", "anthropic", "anthropic/claude-fable-5.1")
