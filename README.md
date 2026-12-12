@@ -130,10 +130,11 @@ python -m fineprint.eval moonshotai/kimi-k3 --dump  # + write the per-field audi
 ```bash
 claude setup-token        # Claude Pro/Max: put the token in .env as CLAUDE_CODE_OAUTH_TOKEN
 codex login               # ChatGPT Plus/Pro (Codex CLI)
+agy                       # Google AI Pro/Ultra (Antigravity CLI): sign in once
 python -m fineprint.eval claude-sonnet-5 --direct --no-publish
 ```
 
-The Codex route is built from its docs and not yet run against a live login.
+The Codex and Antigravity routes are built from their docs and not yet run against a live login.
 
 **Run the whole curated catalog, or the web app:**
 

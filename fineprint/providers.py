@@ -60,7 +60,7 @@ _DIRECT_LABS = {
 }
 
 # Subscription routes and the lab whose catalogue and model names each one uses.
-PLAN_LABS = {"claude_plan": "anthropic", "codex_plan": "openai"}
+PLAN_LABS = {"claude_plan": "anthropic", "codex_plan": "openai", "antigravity_plan": "google"}
 
 
 def route_for(model: dict, direct: bool = False) -> str:
@@ -76,6 +76,10 @@ def route_for(model: dict, direct: bool = False) -> str:
     codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     if brand == "openai" and shutil.which("codex") and (codex_home / "auth.json").exists():
         return "codex_plan"
+    # shortcut: agy keeps its sign-in in the OS keyring, so only the binary is checked; an agy never
+    # signed in fails each call with "authentication required" instead of falling back.
+    if brand == "google" and shutil.which("agy"):
+        return "antigravity_plan"
     env = _DIRECT_LABS.get(brand, (None, None))[0]
     return model["brand"] if env and os.environ.get(env, "").strip() else "openrouter"
 
@@ -247,6 +251,27 @@ def _call_codex_plan(model: dict, user: str):
     return _envelopes(data), usage, latency
 
 
+def _call_antigravity_plan(model: dict, user: str):
+    """One extraction on a Google AI subscription through ``agy -p``, signed in by one interactive
+    ``agy`` session. Google's terms allow its headless mode from another tool, never its tokens
+    directly. Built from the Antigravity docs, untested against a live login."""
+    # shortcut: the prompt rides in argv, which Linux caps at 128 KB per argument; move it to stdin
+    # once agy documents reading the prompt from there.
+    args = ["agy", "-p", SYSTEM + "\n\n" + user, "--output-format", "json",
+            "--json-schema", json.dumps(_SCHEMA["schema"]), "--model", _api_model(model, "antigravity_plan")]
+    if model.get("effort"):
+        args += ["--effort", model["effort"]]
+    t = time.time()
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=360)
+    latency = time.time() - t
+    out = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    if proc.returncode or out.get("status") != "SUCCESS" or not out.get("structured_output"):
+        raise RuntimeError(f"antigravity plan: {out.get('error') or proc.stderr.strip()[:500]}")
+    u = out["usage"]
+    usage = {"in": u["input_tokens"], "out": u["output_tokens"], "reasoning": u.get("thinking_tokens", 0)}
+    return _envelopes(out["structured_output"]), usage, latency
+
+
 def _envelopes(data: dict) -> list:
     fields = [FieldEnvelope(**{k: f.get(k) for k in _FIELD_KEYS}) for f in data.get("fields", [])]
     if not fields:
@@ -254,7 +279,8 @@ def _envelopes(data: dict) -> list:
     return fields
 
 
-_PLAN_CALLS = {"claude_plan": _call_claude_plan, "codex_plan": _call_codex_plan}
+_PLAN_CALLS = {"claude_plan": _call_claude_plan, "codex_plan": _call_codex_plan,
+               "antigravity_plan": _call_antigravity_plan}
 
 
 def call(model: dict, user: str, direct: bool = False):

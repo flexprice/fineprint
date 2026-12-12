@@ -186,6 +186,7 @@ def test_direct_prefers_a_signed_in_subscription_over_the_labs_key(monkeypatch, 
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat")
     assert P.route_for(_m("anthropic", "anthropic/claude-fable-5.1"), direct=True) == "claude_plan"
     assert P.route_for(_m("openai", "openai/gpt-5.5"), direct=True) == "codex_plan"
+    assert P.route_for(_m("google", "google/gemini-3.5-flash"), direct=True) == "antigravity_plan"
     assert P.route_for(_m("anthropic", "anthropic/claude-fable-5.1")) == "openrouter"
 
 
