@@ -286,3 +286,52 @@ def test_openrouter_keeps_the_classic_max_tokens_name(monkeypatch):
 
     assert sent[0].get("max_tokens") == 16000
     assert "max_completion_tokens" not in sent[0]
+
+
+# ── subscription CLIs ────────────────────────────────────────────────────────
+# Each plan route runs the lab's own CLI. These pin what goes on its command line (model name,
+# schema, no API key to bill instead of the plan) and how its output becomes (fields, usage).
+_ENVELOPE = {"fields": [{"field": "currency", "value": "USD", "confidence": "HIGH", "line_ids": ["2"],
+                         "reasoning": "r", "doubt": None}], "open_items": []}
+
+
+def _fake_cli(monkeypatch, stdout, returncode=0, on_run=None):
+    """Stand in for subprocess.run; returns what the route passed to it."""
+    seen = {}
+
+    def run(args, **kw):
+        seen.update(kw, args=args)
+        if on_run:
+            on_run(args)
+        return P.subprocess.CompletedProcess(args, returncode, stdout, "cli stderr")
+    monkeypatch.setattr(P.subprocess, "run", run)
+    return seen
+
+
+def _flag(args, name):
+    return args[args.index(name) + 1]
+
+
+def test_claude_plan_sends_the_schema_and_bills_the_plan_not_the_key(monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-a")
+    seen = _fake_cli(monkeypatch, json.dumps({
+        "structured_output": _ENVELOPE,
+        "usage": {"input_tokens": 2, "cache_creation_input_tokens": 1000, "cache_read_input_tokens": 500,
+                  "output_tokens": 40, "output_tokens_details": {"thinking_tokens": 10}}}))
+
+    fields, usage, _ = P.call(_m("anthropic", "anthropic/claude-fable-5.1"), "USER", direct=True)
+
+    assert [(f.field, f.value) for f in fields] == [("currency", "USD")]
+    assert usage == {"in": 1502, "out": 40, "reasoning": 10}
+    assert _flag(seen["args"], "--model") == "claude-fable-5-1"
+    assert json.loads(_flag(seen["args"], "--json-schema")) == P._SCHEMA["schema"]
+    assert _flag(seen["args"], "--system-prompt") == P.SYSTEM
+    assert seen["input"] == "USER"
+    assert "ANTHROPIC_API_KEY" not in seen["env"]
+
+
+def test_claude_plan_raises_the_clis_own_error(monkeypatch):
+    _fake_cli(monkeypatch, json.dumps({"is_error": True, "result": "model not found"}), returncode=1)
+    with pytest.raises(RuntimeError, match="model not found"):
+        P._call_claude_plan(_m("anthropic", "anthropic/claude-nope-1"), "USER")
