@@ -351,3 +351,36 @@ def test_claude_plan_raises_the_clis_own_error(monkeypatch):
     _fake_cli(monkeypatch, json.dumps({"is_error": True, "result": "model not found"}), returncode=1)
     with pytest.raises(RuntimeError, match="model not found"):
         P._call_claude_plan(_m("anthropic", "anthropic/claude-nope-1"), "USER")
+
+
+def test_codex_plan_sends_the_schema_file_and_bills_the_plan_not_the_key(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-o")
+    monkeypatch.setenv("CODEX_API_KEY", "sk-c")
+    schemas = []
+
+    def answer(args):
+        schemas.append(json.loads(open(_flag(args, "--output-schema")).read()))
+        open(_flag(args, "-o"), "w").write(json.dumps(_ENVELOPE))
+    seen = _fake_cli(monkeypatch, "\n".join(json.dumps(e) for e in [
+        {"type": "thread.started"},
+        {"type": "turn.completed", "usage": {"input_tokens": 900, "cached_input_tokens": 100,
+                                             "output_tokens": 50, "reasoning_output_tokens": 20}}]),
+        on_run=answer)
+
+    fields, usage, _ = P._call_codex_plan({**_m("openai", "openai/gpt-5.5"), "effort": "medium"}, "USER")
+
+    assert [(f.field, f.value) for f in fields] == [("currency", "USD")]
+    assert usage == {"in": 900, "out": 50, "reasoning": 20}
+    assert schemas == [P._SCHEMA["schema"]]
+    assert _flag(seen["args"], "-m") == "gpt-5.5"
+    assert _flag(seen["args"], "-c") == "model_reasoning_effort=medium"
+    assert _flag(seen["args"], "--sandbox") == "read-only"
+    assert seen["args"][-1] == "-" and seen["input"] == P.SYSTEM + "\n\nUSER"
+    assert not {"OPENAI_API_KEY", "CODEX_API_KEY"} & set(seen["env"])
+
+
+def test_codex_plan_raises_the_failed_turn(monkeypatch):
+    _fake_cli(monkeypatch, json.dumps({"type": "turn.failed", "error": {"message": "usage limit reached"}}),
+              returncode=1)
+    with pytest.raises(RuntimeError, match="usage limit reached"):
+        P._call_codex_plan(_m("openai", "openai/gpt-5.5"), "USER")
