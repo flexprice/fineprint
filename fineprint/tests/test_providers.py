@@ -385,3 +385,23 @@ def test_codex_plan_raises_the_failed_turn(monkeypatch):
               returncode=1)
     with pytest.raises(RuntimeError, match="usage limit reached"):
         P._call_codex_plan(_m("openai", "openai/gpt-5.5"), "USER")
+
+
+def test_antigravity_plan_sends_the_schema_and_prompt(monkeypatch):
+    seen = _fake_cli(monkeypatch, json.dumps({
+        "status": "SUCCESS", "structured_output": _ENVELOPE,
+        "usage": {"input_tokens": 800, "output_tokens": 40, "thinking_tokens": 10, "cache_read_tokens": 0}}))
+
+    fields, usage, _ = P._call_antigravity_plan(_m("google", "google/gemini-3.5-flash"), "USER")
+
+    assert [(f.field, f.value) for f in fields] == [("currency", "USD")]
+    assert usage == {"in": 800, "out": 40, "reasoning": 10}
+    assert _flag(seen["args"], "-p") == P.SYSTEM + "\n\nUSER"
+    assert json.loads(_flag(seen["args"], "--json-schema")) == P._SCHEMA["schema"]
+    assert _flag(seen["args"], "--model") == "gemini-3.5-flash"
+
+
+def test_antigravity_plan_raises_the_clis_own_error(monkeypatch):
+    _fake_cli(monkeypatch, json.dumps({"status": "ERROR", "error": "authentication required"}), returncode=1)
+    with pytest.raises(RuntimeError, match="authentication required"):
+        P._call_antigravity_plan(_m("google", "google/gemini-3.5-flash"), "USER")
