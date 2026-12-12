@@ -164,9 +164,13 @@ def test_default_route_is_openrouter_even_with_every_direct_key_present(monkeypa
 def test_direct_opt_in_routes_first_party_to_their_own_api(monkeypatch):
     for k, v in _ALL_KEYS.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     assert P.route_for(_m("openai", "openai/gpt-5.5"), direct=True) == "openai"
     assert P.route_for(_m("anthropic", "anthropic/claude-fable-5.1"), direct=True) == "anthropic"
     assert P.route_for(_m("google", "google/gemini-3.5-flash"), direct=True) == "google"
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat")
+    assert P.route_for(_m("anthropic", "anthropic/claude-fable-5.1"), direct=True) == "claude_plan"
+    assert P.route_for(_m("anthropic", "anthropic/claude-fable-5.1")) == "openrouter"
 
 
 def test_direct_opt_in_still_sends_third_party_models_via_openrouter(monkeypatch):
