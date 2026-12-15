@@ -157,23 +157,22 @@ Per-client conventions layer on top of the base rules — see [`overrides/`](ove
 
 ---
 
-## Autonomous watch loop
+## Autonomous model discovery
 
-FinePrint can score new models the day they ship — no human in the loop:
+FinePrint can surface newly released chat models soon after they appear on models.dev:
 
 ```mermaid
 flowchart LR
-    A[OpenRouter /models] -->|diff vs seen set| B{New model?}
-    B -->|yes· per-model timeout| C[fineprint.eval]
-    C --> D[Publish· Vercel deploy hook]
-    C --> E[Announce· Slack Block Kit]
-    B -->|no| F[sleep · ~free poll]
+    A[models.dev] -->|daily inspection| B{New chat model?}
+    B -->|yes| C[python -m fineprint.market_data]
+    C --> D[Test and build validation]
+    D --> E[Pull request]
+    B -->|no| F[Stop without changes]
 ```
 
-One portable entrypoint — `python -m fineprint.watch` — detects genuinely-new models, evaluates each
-in a sandboxed child process with a wall-clock cap (a broken/slow endpoint gets skipped, never wedges
-the loop), publishes the site, and posts a Slack card. Deploy it on Modal, GitHub Actions, or any
-crontab. See [`fineprint/AUTOMATION.md`](fineprint/AUTOMATION.md).
+The external Devin bot discovers new general-purpose chat models, refreshes market data, validates
+the site, and opens a pull request. It does not merge, deploy, or send notifications. See
+[`fineprint/AUTOMATION.md`](fineprint/AUTOMATION.md).
 
 ---
 

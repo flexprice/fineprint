@@ -1,6 +1,6 @@
 import raw from "./market-data.json";
 
-export type SourceKey = "artificial_analysis" | "arena" | "openrouter" | "openrouter_catalog" | "flexprice_tasks";
+export type SourceKey = "artificial_analysis" | "arena" | "openrouter" | "openrouter_catalog" | "openrouter_feed" | "modelsdev" | "flexprice_tasks";
 export type ExternalModel = {
   id: string;
   label: string;
@@ -12,6 +12,9 @@ export type ExternalModel = {
   ranked?: boolean;
   metrics?: { capability?: number | null; preference?: number | null; adoption?: number | null };
   metric_basis?: { capability?: "observed" | "derived"; preference?: "observed" | "derived"; adoption?: "observed" | "derived" };
+  release_date?: string | null;
+  is_recent?: boolean;
+  modelsdev?: { id: string; provider_entries?: number; last_updated?: string | null };
   sources: Partial<Record<SourceKey, { raw: number; normalized: number; votes?: number }>>;
 };
 export type OpenRouterModel = { id: string; label: string; creator: string; openrouter_ids: string[] };
@@ -26,9 +29,11 @@ export type MarketData = {
   sources: Partial<Record<SourceKey, { label: string; url: string }>>;
   source_errors?: Partial<Record<SourceKey, string>>;
   openrouter_usage_coverage?: number;
+  modelsdev_coverage?: number;
   preview_fixture?: boolean;
   methodology: {
     weights: Record<string, number>;
+    discovery?: string;
     task_weights?: Record<string, number>;
     weight_selection?: string;
     index_description?: string;
