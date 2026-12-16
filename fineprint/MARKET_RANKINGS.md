@@ -32,9 +32,9 @@ python3 -m fineprint.market_data
 
 The catalog and monthly ranking feed are public. OpenRouter's separate documented Data API requires authentication, so the refresh reads the public rankings feed used by its website. The website feed is undocumented and may change. Arena ratings come from the official public Arena Leaderboard Dataset on Hugging Face. If required source coverage drops below the minimum expected size, the refresh stops and keeps the prior snapshot. Arena is optional because its public dataset can lag new releases; a refresh without Arena records the source warning rather than discarding otherwise complete data. The refresh does not call models or require `OPENROUTER_API_KEY`. models.dev rows immediately appear in the leaderboard with release metadata, while only callable OpenRouter models appear in the scan picker.
 
-## Schedule
+## Running the refresh
 
-An external scheduled Devin bot runs daily, updates this snapshot, and opens or updates the `bot/modelsdev-daily` pull request only when a newly ranked models.dev model appears. It does not merge, deploy, or send notifications. It needs no provider or model-inference secret for public ranking data. Do not invoke `fineprint.watch` or `fineprint.eval` for catalog/ranking updates; they are retired from automatic ranking refreshes. The PDF scan may still use a model call when a user explicitly submits a document.
+The refresh runs on demand with the command above and needs no provider or model-inference secret. Do not invoke `fineprint.watch` or `fineprint.eval` for catalog/ranking updates; they are retired from automatic ranking refreshes. The PDF scan may still use a model call when a user explicitly submits a document.
 
 ## Data interpretation
 

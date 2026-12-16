@@ -157,22 +157,20 @@ Per-client conventions layer on top of the base rules — see [`overrides/`](ove
 
 ---
 
-## Autonomous model discovery
+## Model discovery
 
-FinePrint can surface newly released chat models soon after they appear on models.dev:
+FinePrint finds newly released chat models on models.dev and adds them to the public rankings:
 
 ```mermaid
 flowchart LR
-    A[models.dev] -->|daily inspection| B{New chat model?}
-    B -->|yes| C[python -m fineprint.market_data]
-    C --> D[Test and build validation]
-    D --> E[Pull request]
-    B -->|no| F[Stop without changes]
+    A[models.dev] --> B[python -m fineprint.market_data]
+    S[OpenRouter, Artificial Analysis, Arena] --> B
+    B -->|required sources complete| C[Updated market-data.json]
+    B -->|required source missing| D[Keep previous snapshot]
 ```
 
-The external Devin bot discovers new general-purpose chat models, refreshes market data, validates
-the site, and opens a pull request. It does not merge, deploy, or send notifications. See
-[`fineprint/AUTOMATION.md`](fineprint/AUTOMATION.md).
+Run `python3 -m fineprint.market_data` to refresh the rankings. It makes no model calls and needs no
+provider API key. See [`fineprint/AUTOMATION.md`](fineprint/AUTOMATION.md).
 
 ---
 
