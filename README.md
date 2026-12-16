@@ -157,23 +157,20 @@ Per-client conventions layer on top of the base rules — see [`overrides/`](ove
 
 ---
 
-## Autonomous watch loop
+## Model discovery
 
-FinePrint can score new models the day they ship — no human in the loop:
+FinePrint finds newly released chat models on models.dev and adds them to the public rankings:
 
 ```mermaid
 flowchart LR
-    A[OpenRouter /models] -->|diff vs seen set| B{New model?}
-    B -->|yes· per-model timeout| C[fineprint.eval]
-    C --> D[Publish· Vercel deploy hook]
-    C --> E[Announce· Slack Block Kit]
-    B -->|no| F[sleep · ~free poll]
+    A[models.dev] --> B[python -m fineprint.market_data]
+    S[OpenRouter, Artificial Analysis, Arena] --> B
+    B -->|required sources complete| C[Updated market-data.json]
+    B -->|required source missing| D[Keep previous snapshot]
 ```
 
-One portable entrypoint — `python -m fineprint.watch` — detects genuinely-new models, evaluates each
-in a sandboxed child process with a wall-clock cap (a broken/slow endpoint gets skipped, never wedges
-the loop), publishes the site, and posts a Slack card. Deploy it on Modal, GitHub Actions, or any
-crontab. See [`fineprint/AUTOMATION.md`](fineprint/AUTOMATION.md).
+Run `python3 -m fineprint.market_data` to refresh the rankings. It makes no model calls and needs no
+provider API key. See [`fineprint/AUTOMATION.md`](fineprint/AUTOMATION.md).
 
 ---
 

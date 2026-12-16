@@ -13,8 +13,8 @@ const LABS = [
 // OpenRouter author slug -> lab, where the slug differs from the lab id or one lab publishes
 // under two slugs.
 const LAB_OF: Record<string, string> = {
-  "x-ai": "xai", mistralai: "mistral", moonshotai: "moonshot", "z-ai": "zhipu",
-  "meta-llama": "meta", "bytedance-seed": "bytedance",
+  "x-ai": "xai", mistralai: "mistral", moonshotai: "moonshot", "z-ai": "zhipu", zhipuai: "zhipu",
+  alibaba: "qwen", "meta-llama": "meta", "bytedance-seed": "bytedance",
 };
 
 // Names for labs whose OpenRouter "Lab: Model" prefix is missing or not the name we show.
@@ -44,13 +44,14 @@ export function LabMarquee() {
   // Ranked rows, not the picker catalog: the catalog also carries OpenRouter's moving
   // "~lab/...-latest" aliases and routers, which put a lab on the strip twice and routers on it
   // as labs.
-  const sourceLabs = [...new Set(marketData.rows.map((m) => labOf(m.creator)))].filter((lab) => !OFF_STRIP.has(lab));
-  const labs = sourceLabs.length ? sourceLabs : [...LABS];
-  const row = [...labs, ...labs];
+  const availableLabs = new Set(marketData.rows.map((m) => labOf(m.creator)));
+  const labs = LABS.filter((lab) => availableLabs.has(lab) && !OFF_STRIP.has(lab));
+  const visibleLabs = labs.length ? labs : [...LABS];
+  const row = [...visibleLabs, ...visibleLabs];
   return (
     <div className="fp-marquee" aria-label="Model providers">
       {/* 1.6s per lab keeps the scroll speed the same however many labs the data lists. */}
-      <div className="fp-marquee-track" style={{ ["--fp-marquee-duration" as string]: `${labs.length * 1.6}s` }}>
+      <div className="fp-marquee-track" style={{ ["--fp-marquee-duration" as string]: `${visibleLabs.length * 1.6}s` }}>
         {row.map((brand, i) => (
           <span key={`${brand}-${i}`} className="fp-marquee-item">
             <ProviderIcon brand={brand} size={30} />

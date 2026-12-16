@@ -1,8 +1,9 @@
 """Build Flexprice model metrics from publicly accessible model ranking portals.
 
-No model calls are made here. The OpenRouter catalog and public monthly rankings feed,
-Artificial Analysis, and Arena provide the inputs. A source failure stops the
-refresh so the previous public snapshot remains in place. The paid Data API is not required.
+No model calls are made here. models.dev provides discovery, while the OpenRouter catalog and
+public monthly rankings feed, Artificial Analysis, and the official Arena dataset provide scoring
+inputs. A required source failure stops the refresh so the previous public snapshot remains in place.
+The paid Data API is not required.
 """
 from __future__ import annotations
 
@@ -10,8 +11,9 @@ import json
 import math
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -22,9 +24,13 @@ OPENROUTER_RANKINGS = "https://openrouter.ai/rankings"
 OPENROUTER_RANKINGS_FEED = "https://openrouter.ai/api/frontend/v1/rankings/models?view=month"
 AA_URL = "https://artificialanalysis.ai/leaderboards/models"
 ARENA_URL = "https://arena.ai/leaderboard"
+ARENA_DATASET = "lmarena-ai/leaderboard-dataset"
+ARENA_DATASET_URL = "https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset"
+MODELSDEV_URL = "https://models.dev/api.json"
 SOURCES = {
+    "modelsdev": {"label": "models.dev", "url": "https://models.dev"},
     "artificial_analysis": {"label": "Artificial Analysis", "url": AA_URL},
-    "arena": {"label": "LMArena", "url": ARENA_URL},
+    "arena": {"label": "Arena", "url": ARENA_DATASET_URL},
     "openrouter": {"label": "OpenRouter", "url": "https://openrouter.ai/rankings"},
     "openrouter_catalog": {"label": "OpenRouter model catalog", "url": OPENROUTER_MODELS},
 }
@@ -50,6 +56,7 @@ def build_methodology() -> dict:
         "task_weights": TASK_WEIGHTS,
         "weight_selection": "Use task_weights when a model has sources.flexprice_tasks; otherwise use weights.",
         "index_description": f"Models with Flexprice task results: {formula(TASK_WEIGHTS)}. Models without task results: {formula(WEIGHTS)}.",
+        "discovery": "Model discovery uses current general-purpose chat models grouped to canonical owners on models.dev. OpenRouter remains the extraction catalog and public usage source.",
         "normalization": "Capability uses the Artificial Analysis Intelligence Index when published, otherwise a catalog-feature estimate calibrated against benchmarked models with a 10-point text capability floor. Preference combines Arena ratings (70%) and developer request activity (30%) where Arena is available; otherwise it uses request activity. Adoption is log-scaled OpenRouter token volume. Models with no published usage receive zero for request activity and adoption.",
         "task_normalization": "The local Flexprice task composite is 0.35 × accuracy + 0.30 × extraction + 0.20 × convention + 0.15 × max(0, 100 − hallucination) − 0.20 × consistency, clamped to 0–100 and rounded to one decimal. With two or more matched models, composites are min-max normalized to 0–100; if all composites are equal, they normalize to 100. A single matched model keeps its composite score. The Index uses this normalized task score.",
         "metrics": FLEX_METRICS,
@@ -89,7 +96,7 @@ def _flight_payload(html: str) -> str:
     return "\n".join(json.loads(chunk) for chunk in chunks)
 
 
-def _balanced_object(text: str, at: int) -> dict | None:
+def _balanced_object(text: str, at: int, required_key: str | None = None) -> dict | None:
     start = text.rfind("{", 0, at)
     while start >= 0:
         depth, quoted, escaped = 0, False, False
@@ -105,8 +112,13 @@ def _balanced_object(text: str, at: int) -> dict | None:
             elif c == "}":
                 depth -= 1
                 if depth == 0:
-                    try: return json.loads(text[start:i + 1])
-                    except json.JSONDecodeError: break
+                    try:
+                        obj = json.loads(text[start:i + 1])
+                        if required_key is None or required_key in obj:
+                            return obj
+                    except json.JSONDecodeError:
+                        pass
+                    break
         start = text.rfind("{", 0, start)
     return None
 
@@ -114,16 +126,17 @@ def _balanced_object(text: str, at: int) -> dict | None:
 def parse_aa(html: str) -> dict[str, dict]:
     text, rows = _flight_payload(html), {}
     for match in re.finditer(r'"intelligenceIndex"\s*:', text):
-        obj = _balanced_object(text, match.start())
+        obj = _balanced_object(text, match.start(), "intelligenceIndex")
         if not obj or not isinstance(obj.get("intelligenceIndex"), (int, float)) or obj["intelligenceIndex"] <= 0:
             continue
-        slug = obj.get("slug") or obj.get("modelSlug")
+        release = obj.get("release") if isinstance(obj.get("release"), dict) else {}
+        slug = obj.get("slug") or obj.get("modelSlug") or release.get("slug")
         if not slug: continue
         key = normalize(str(slug))
         if obj.get("deprecated"): continue
         old = rows.get(key)
         if old is None or obj["intelligenceIndex"] > old["score"]:
-            rows[key] = {"score": float(obj["intelligenceIndex"]), "label": obj.get("name") or obj.get("modelName")}
+            rows[key] = {"score": float(obj["intelligenceIndex"]), "label": obj.get("name") or obj.get("modelName") or release.get("name")}
     if not rows:
         raise ValueError("Artificial Analysis page did not contain parseable Intelligence Index rows")
     return rows
@@ -133,7 +146,7 @@ def parse_arena(html: str) -> dict[str, dict]:
     text, rows = _flight_payload(html), {}
     excluded = ("-webdev", "-vision", "-search", "-document")
     for match in re.finditer(r'"modelKey"\s*:', text):
-        obj = _balanced_object(text, match.start())
+        obj = _balanced_object(text, match.start(), "rating")
         if not obj or not isinstance(obj.get("rating"), (int, float)): continue
         key_raw = str(obj.get("modelKey") or "")
         if not key_raw or any(key_raw.lower().endswith(x) for x in excluded) or any(x in key_raw.lower() for x in ("harness", "codex")): continue
@@ -146,6 +159,50 @@ def parse_arena(html: str) -> dict[str, dict]:
     if not rows:
         raise ValueError("Arena page did not contain parseable text/chat ratings")
     return rows
+
+
+def parse_arena_dataset_rows(records: list[dict]) -> dict[str, dict]:
+    """Convert the official Arena leaderboard dataset's overall text rows to ranking inputs."""
+    rows = {}
+    for record in records:
+        if record.get("category") != "overall" or not isinstance(record.get("rating"), (int, float)) or record["rating"] <= 0:
+            continue
+        key = normalize(str(record.get("model_name") or ""))
+        if not key:
+            continue
+        old = rows.get(key)
+        if old is None or record["rating"] > old["score"]:
+            rows[key] = {
+                "score": float(record["rating"]),
+                "votes": int(record.get("vote_count") or 0),
+                "label": record.get("model_name"),
+            }
+    if not rows:
+        raise ValueError("Arena dataset did not contain parseable overall text ratings")
+    return rows
+
+
+def fetch_arena_dataset() -> dict[str, dict]:
+    """Fetch the official public Arena leaderboard dataset through Hugging Face's rows API."""
+    records = []
+    offset = 0
+    total = None
+    while total is None or offset < total:
+        params = urllib.parse.urlencode({
+            "dataset": ARENA_DATASET,
+            "config": "text",
+            "split": "latest",
+            "offset": offset,
+            "length": 100,
+            "where": "\"category\"='overall'",
+        })
+        payload = fetch_json(f"https://datasets-server.huggingface.co/filter?{params}")
+        records.extend((row.get("row") or {}) for row in payload.get("rows") or [])
+        total = int(payload.get("num_rows_total") or 0)
+        offset += int(payload.get("num_rows_per_page") or 100)
+        if not payload.get("rows"):
+            break
+    return parse_arena_dataset_rows(records)
 
 
 def parse_openrouter_rankings(html: str) -> tuple[list[dict], str]:
@@ -259,6 +316,71 @@ def load_flexprice_tasks(path: Path = FLEXPRICE_TASKS_PATH) -> dict[str, dict]:
     return rows
 
 
+def catalog_label_key(label: object) -> str:
+    """Comparison key for display names, ignoring provider prefixes and punctuation."""
+    text = str(label or "")
+    if ":" in text:
+        text = text.split(":", 1)[1]
+    return "".join(character for character in text.lower() if character.isalnum())
+
+
+def modelsdev_match_keys(group: dict) -> set[str]:
+    """Keys used to match a models.dev canonical model to dated OpenRouter releases."""
+    keys = {normalize(str(group["id"]))}
+    released = group.get("release_date")
+    canonical_id = str(group["id"])
+    if released:
+        short_date = released.strftime("%m%d")
+        full_date = released.strftime("%Y%m%d")
+        for separator in ("-", "_"):
+            suffix = f"{separator}{short_date}"
+            if canonical_id.endswith(suffix):
+                keys.add(normalize(canonical_id[:-len(suffix)] + separator + full_date))
+    return keys
+
+
+def merge_modelsdev_catalog(openrouter_catalog: list[dict], groups: list[dict]) -> list[dict]:
+    """Add models.dev rows that OpenRouter does not already carry.
+
+    OpenRouter entries stay authoritative for callable model metadata. models.dev contributes
+    release metadata and discovery for models that have not appeared in the OpenRouter catalog yet.
+    """
+    from fineprint.modelsdev import to_catalog_item
+    merged = list(openrouter_catalog)
+    existing = {
+        normalize(str(item.get("canonical_slug") or item.get("id") or ""))
+        for item in openrouter_catalog
+        if item.get("canonical_slug") or item.get("id")
+    }
+    existing_labels = {catalog_label_key(item.get("name")) for item in openrouter_catalog if item.get("name")}
+    for group in groups:
+        keys = modelsdev_match_keys(group)
+        if keys & existing or catalog_label_key(group["label"]) in existing_labels:
+            continue
+        merged.append(to_catalog_item(group))
+        existing.update(keys)
+    return merged
+
+
+def attach_modelsdev_metadata(rows: list[dict], groups: list[dict], today: date) -> None:
+    """Attach canonical models.dev labels, release dates, and new-release state to ranking rows."""
+    by_key = {key: group for group in groups for key in modelsdev_match_keys(group)}
+    by_label = {catalog_label_key(group["label"]): group for group in groups}
+    recent_cutoff_days = 30
+    for row in rows:
+        group = by_key.get(normalize(str(row.get("id") or ""))) or by_label.get(catalog_label_key(row.get("label")))
+        if group is None:
+            continue
+        released = group.get("release_date")
+        row["label"] = group["label"]
+        row["release_date"] = released.isoformat() if released else None
+        row["is_recent"] = bool(released and 0 <= (today - released).days <= recent_cutoff_days)
+        row["modelsdev"] = {
+            "id": group["id"],
+            "provider_entries": group.get("provider_entries", 0),
+            "last_updated": group["last_updated"].isoformat() if group.get("last_updated") else None,
+        }
+
 
 def catalog_capability(item: dict) -> float:
     """A fixed, reproducible feature envelope from public model-card fields."""
@@ -321,7 +443,7 @@ def build(catalog: list[dict], usage_data: list[dict], aa: dict[str, dict], aren
         })
         if model_id not in model["openrouter_ids"]: model["openrouter_ids"].append(model_id)
 
-    picker_models = models
+    picker_models = {key: model for key, model in models.items() if not catalog_items.get(key, {}).get("modelsdev_only")}
     # Moving aliases and routers do not identify one underlying model and cannot
     # receive a stable model score. They remain available in the scan picker.
     models = {key: model for key, model in models.items()
@@ -419,11 +541,31 @@ def build(catalog: list[dict], usage_data: list[dict], aa: dict[str, dict], aren
         rank += 1
         row["rank"] = rank
     return {
-        "schema_version": 4, "as_of": as_of, "window": "Public monthly model usage and current ranking signals",
+        "schema_version": 5, "as_of": as_of, "window": "Public monthly model usage and current ranking signals",
         "methodology": build_methodology(),
         "sources": SOURCES, "n_models": len(result_rows), "n_ranked": sum(row["ranked"] for row in result_rows), "rows": result_rows,
         "catalog": sorted(({"id": m["id"], "label": m["label"], "creator": m["creator"], "openrouter_ids": m["openrouter_ids"]} for m in picker_models.values()), key=lambda m: m["label"].lower()),
     }
+
+
+ARENA_MIN_RATINGS = 30
+OPENROUTER_MIN_MODELS = 100
+AA_MIN_MODELS = 40
+MODELSDEV_MIN_MODELS = 100
+
+
+def optional_arena(failures: dict[str, str], arena: dict[str, dict]) -> dict[str, dict]:
+    """Use Arena only when its dataset was read in full."""
+    if "arena" not in failures and len(arena) < ARENA_MIN_RATINGS:
+        failures["arena"] = f"Arena dataset gave only {len(arena)} ratings (expected at least {ARENA_MIN_RATINGS})"
+    return {} if "arena" in failures else arena
+
+
+def require_inputs(failures: dict[str, str], usage_data: list[dict], aa: dict[str, dict], arena: dict[str, dict], modelsdev_count: int) -> None:
+    """Keep the previous snapshot unless every required source was read in full."""
+    required = {key: error for key, error in failures.items() if key != "arena"}
+    if required or len(usage_data) < OPENROUTER_MIN_MODELS or len(aa) < AA_MIN_MODELS or modelsdev_count < MODELSDEV_MIN_MODELS:
+        raise RuntimeError(f"Ranking inputs are incomplete; keeping the previous published snapshot. Coverage: OpenRouter {len(usage_data)}, Artificial Analysis {len(aa)}, Arena {len(arena)}, models.dev {modelsdev_count}. Errors: {failures}")
 
 
 def sync(output: Path = DEFAULT_OUTPUT, offline: bool = False,
@@ -450,7 +592,7 @@ def sync(output: Path = DEFAULT_OUTPUT, offline: bool = False,
                 existing = json.loads(output.read_text())
             except (OSError, json.JSONDecodeError):
                 existing = {}
-            payload = {"schema_version": existing.get("schema_version", 4), "as_of": existing.get("as_of") or datetime.now(timezone.utc).isoformat(),
+            payload = {"schema_version": existing.get("schema_version", 5), "as_of": existing.get("as_of") or datetime.now(timezone.utc).isoformat(),
                        "window": existing.get("window", "Ranking refresh pending"), "methodology": existing.get("methodology", {"weights": WEIGHTS}),
                        "sources": SOURCES, "n_models": existing.get("n_models", 0), "n_ranked": existing.get("n_ranked", 0), "rows": existing.get("rows", []), "source_errors": existing.get("source_errors", {}),
                        "catalog": catalog_for_playground(catalog_payload.get("data", []))}
@@ -460,8 +602,14 @@ def sync(output: Path = DEFAULT_OUTPUT, offline: bool = False,
         failures = {}
         try: aa = parse_aa(fetch_text(AA_URL))
         except (OSError, ValueError, urllib.error.URLError) as exc: aa = {}; failures["artificial_analysis"] = str(exc)
-        try: arena = parse_arena(fetch_text(ARENA_URL))
-        except (OSError, ValueError, urllib.error.URLError) as exc: arena = {}; failures["arena"] = str(exc)
+        try:
+            arena = fetch_arena_dataset()
+        except (OSError, ValueError, urllib.error.URLError) as dataset_exc:
+            try:
+                arena = parse_arena(fetch_text(ARENA_URL))
+            except (OSError, ValueError, urllib.error.URLError) as page_exc:
+                arena = {}
+                failures["arena"] = f"Dataset: {dataset_exc}; page: {page_exc}"
         try:
             usage_data, as_of = parse_openrouter_feed(fetch_json(OPENROUTER_RANKINGS_FEED))
         except (OSError, ValueError, urllib.error.URLError) as feed_exc:
@@ -471,13 +619,22 @@ def sync(output: Path = DEFAULT_OUTPUT, offline: bool = False,
             except (OSError, ValueError, urllib.error.URLError) as page_exc:
                 usage_data, as_of = [], datetime.now(timezone.utc).isoformat()
                 failures["openrouter"] = f"Feed: {feed_exc}; page: {page_exc}"
-        if failures or len(usage_data) < 100 or len(aa) < 40 or len(arena) < 30:
-            raise RuntimeError(f"Ranking inputs are incomplete; keeping the previous published snapshot. Coverage: OpenRouter {len(usage_data)}, Artificial Analysis {len(aa)}, Arena {len(arena)}. Errors: {failures}")
-        payload = build(catalog_payload.get("data", []), usage_data, aa, arena, as_of,
+        try:
+            from fineprint.modelsdev import group_models
+            modelsdev_groups = group_models(fetch_json(MODELSDEV_URL))
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            modelsdev_groups = []
+            failures["modelsdev"] = str(exc)
+        arena = optional_arena(failures, arena)
+        require_inputs(failures, usage_data, aa, arena, len(modelsdev_groups))
+        merged_catalog = merge_modelsdev_catalog(catalog_payload.get("data", []), modelsdev_groups)
+        payload = build(merged_catalog, usage_data, aa, arena, as_of,
                         flexprice_tasks=flexprice_tasks)
+        attach_modelsdev_metadata(payload["rows"], modelsdev_groups, datetime.now(timezone.utc).date())
         payload["source_errors"] = failures
         payload["openrouter_usage_coverage"] = len(usage_data)
-        payload["window"] = "OpenRouter public monthly usage and current public model signals"
+        payload["modelsdev_coverage"] = len(modelsdev_groups)
+        payload["window"] = "OpenRouter public monthly usage, models.dev discovery, and current public model signals"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
     return payload
@@ -487,15 +644,18 @@ def catalog_for_playground(catalog: list[dict]) -> list[dict]:
     """Reduce OpenRouter catalog entries to chat models the document scan can use."""
     out = []
     excluded = ("whisper", "tts", "embed", "moderation", "rerank", "dall-e", "sora", "video", "audio", "ocr", "image", "translation", "-mt2", "nllb", "madlad")
+    seen = set()
     for item in catalog:
-        model_id = item.get("canonical_slug") or item.get("id")
-        if not model_id or ":" in model_id: continue
+        dedupe_key = item.get("canonical_slug") or item.get("id")
+        model_id = item.get("id") or item.get("canonical_slug")
+        if not model_id or not dedupe_key or ":" in model_id or dedupe_key in seen: continue
         arch = item.get("architecture") or {}
         inputs, outputs = arch.get("input_modalities") or [], arch.get("output_modalities") or []
         if inputs and "text" not in inputs: continue
         if outputs and "text" not in outputs: continue
         if outputs and any(modality != "text" for modality in outputs): continue
         if any(token in model_id.lower() for token in excluded): continue
+        seen.add(dedupe_key)
         out.append({"id": model_id, "label": item.get("name") or model_id,
                     "creator": model_id.split("/", 1)[0], "openrouter_ids": [model_id]})
     return sorted(out, key=lambda row: row["label"].lower())
