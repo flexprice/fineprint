@@ -149,6 +149,14 @@ def test_call_falls_through_when_first_attempt_errors(mock_client):
 _ALL_KEYS = {"OPENAI_API_KEY": "sk-o", "ANTHROPIC_API_KEY": "sk-a", "GEMINI_API_KEY": "sk-g"}
 
 
+@pytest.fixture(autouse=True)
+def _no_signed_in_plans(monkeypatch, tmp_path):
+    """Routing must not depend on which subscription CLIs the test machine has signed in."""
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(P.shutil, "which", lambda _: None)
+
+
 def _m(brand, orid):
     return {"id": orid.split("/", 1)[1], "brand": brand, "provider": "openrouter", "openrouter_id": orid}
 
@@ -167,6 +175,20 @@ def test_direct_opt_in_routes_first_party_to_their_own_api(monkeypatch):
     assert P.route_for(_m("openai", "openai/gpt-5.5"), direct=True) == "openai"
     assert P.route_for(_m("anthropic", "anthropic/claude-fable-5.1"), direct=True) == "anthropic"
     assert P.route_for(_m("google", "google/gemini-3.5-flash"), direct=True) == "google"
+
+
+def test_direct_prefers_a_signed_in_subscription_over_the_labs_key(monkeypatch, tmp_path):
+    for k, v in _ALL_KEYS.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(P.shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+    assert P.route_for(_m("openai", "openai/gpt-5.5"), direct=True) == "openai"  # codex not logged in
+    (tmp_path / "auth.json").write_text("{}")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat")
+    assert P.route_for(_m("anthropic", "anthropic/claude-fable-5.1"), direct=True) == "claude_plan"
+    assert P.route_for(_m("openai", "openai/gpt-5.5"), direct=True) == "codex_plan"
+    assert P.route_for(_m("google", "google/gemini-3.5-flash"), direct=True) == "antigravity_plan"
+    assert P.route_for(_m("xai", "x-ai/grok-4.5"), direct=True) == "grok_plan"
+    assert P.route_for(_m("anthropic", "anthropic/claude-fable-5.1")) == "openrouter"
 
 
 def test_direct_opt_in_still_sends_third_party_models_via_openrouter(monkeypatch):
@@ -282,3 +304,125 @@ def test_openrouter_keeps_the_classic_max_tokens_name(monkeypatch):
 
     assert sent[0].get("max_tokens") == 16000
     assert "max_completion_tokens" not in sent[0]
+
+
+# ── subscription CLIs ────────────────────────────────────────────────────────
+# Each plan route runs the lab's own CLI. These pin what goes on its command line (model name,
+# schema, no API key to bill instead of the plan) and how its output becomes (fields, usage).
+_ENVELOPE = {"fields": [{"field": "currency", "value": "USD", "confidence": "HIGH", "line_ids": ["2"],
+                         "reasoning": "r", "doubt": None}], "open_items": []}
+
+
+def _fake_cli(monkeypatch, stdout, returncode=0, on_run=None):
+    """Stand in for subprocess.run; returns what the route passed to it."""
+    seen = {}
+
+    def run(args, **kw):
+        seen.update(kw, args=args)
+        if on_run:
+            on_run(args)
+        return P.subprocess.CompletedProcess(args, returncode, stdout, "cli stderr")
+    monkeypatch.setattr(P.subprocess, "run", run)
+    return seen
+
+
+def _flag(args, name):
+    return args[args.index(name) + 1]
+
+
+def test_claude_plan_sends_the_schema_and_bills_the_plan_not_the_key(monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-a")
+    seen = _fake_cli(monkeypatch, json.dumps({
+        "structured_output": _ENVELOPE,
+        "usage": {"input_tokens": 2, "cache_creation_input_tokens": 1000, "cache_read_input_tokens": 500,
+                  "output_tokens": 40, "output_tokens_details": {"thinking_tokens": 10}}}))
+
+    fields, usage, _ = P.call(_m("anthropic", "anthropic/claude-fable-5.1"), "USER", direct=True)
+
+    assert [(f.field, f.value) for f in fields] == [("currency", "USD")]
+    assert usage == {"in": 1502, "out": 40, "reasoning": 10}
+    assert _flag(seen["args"], "--model") == "claude-fable-5-1"
+    assert json.loads(_flag(seen["args"], "--json-schema")) == P._SCHEMA["schema"]
+    assert _flag(seen["args"], "--system-prompt") == P.SYSTEM
+    assert seen["input"] == "USER"
+    assert "ANTHROPIC_API_KEY" not in seen["env"]
+
+
+def test_claude_plan_raises_the_clis_own_error(monkeypatch):
+    _fake_cli(monkeypatch, json.dumps({"is_error": True, "result": "model not found"}), returncode=1)
+    with pytest.raises(RuntimeError, match="model not found"):
+        P._call_claude_plan(_m("anthropic", "anthropic/claude-nope-1"), "USER")
+
+
+def test_codex_plan_sends_the_schema_file_and_bills_the_plan_not_the_key(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-o")
+    monkeypatch.setenv("CODEX_API_KEY", "sk-c")
+    schemas = []
+
+    def answer(args):
+        schemas.append(json.loads(open(_flag(args, "--output-schema")).read()))
+        open(_flag(args, "-o"), "w").write(json.dumps(_ENVELOPE))
+    seen = _fake_cli(monkeypatch, "\n".join(json.dumps(e) for e in [
+        {"type": "thread.started"},
+        {"type": "turn.completed", "usage": {"input_tokens": 900, "cached_input_tokens": 100,
+                                             "output_tokens": 50, "reasoning_output_tokens": 20}}]),
+        on_run=answer)
+
+    fields, usage, _ = P._call_codex_plan({**_m("openai", "openai/gpt-5.5"), "effort": "medium"}, "USER")
+
+    assert [(f.field, f.value) for f in fields] == [("currency", "USD")]
+    assert usage == {"in": 900, "out": 50, "reasoning": 20}
+    assert schemas == [P._SCHEMA["schema"]]
+    assert _flag(seen["args"], "-m") == "gpt-5.5"
+    assert _flag(seen["args"], "-c") == "model_reasoning_effort=medium"
+    assert _flag(seen["args"], "--sandbox") == "read-only"
+    assert seen["args"][-1] == "-" and seen["input"] == P.SYSTEM + "\n\nUSER"
+    assert not {"OPENAI_API_KEY", "CODEX_API_KEY"} & set(seen["env"])
+
+
+def test_codex_plan_raises_the_failed_turn(monkeypatch):
+    _fake_cli(monkeypatch, json.dumps({"type": "turn.failed", "error": {"message": "usage limit reached"}}),
+              returncode=1)
+    with pytest.raises(RuntimeError, match="usage limit reached"):
+        P._call_codex_plan(_m("openai", "openai/gpt-5.5"), "USER")
+
+
+def test_antigravity_plan_sends_the_schema_and_prompt(monkeypatch):
+    seen = _fake_cli(monkeypatch, json.dumps({
+        "status": "SUCCESS", "structured_output": _ENVELOPE,
+        "usage": {"input_tokens": 800, "output_tokens": 40, "thinking_tokens": 10, "cache_read_tokens": 0}}))
+
+    fields, usage, _ = P._call_antigravity_plan(_m("google", "google/gemini-3.5-flash"), "USER")
+
+    assert [(f.field, f.value) for f in fields] == [("currency", "USD")]
+    assert usage == {"in": 800, "out": 40, "reasoning": 10}
+    assert _flag(seen["args"], "-p") == P.SYSTEM + "\n\nUSER"
+    assert json.loads(_flag(seen["args"], "--json-schema")) == P._SCHEMA["schema"]
+    assert _flag(seen["args"], "--model") == "gemini-3.5-flash"
+
+
+def test_antigravity_plan_raises_the_clis_own_error(monkeypatch):
+    _fake_cli(monkeypatch, json.dumps({"status": "ERROR", "error": "authentication required"}), returncode=1)
+    with pytest.raises(RuntimeError, match="authentication required"):
+        P._call_antigravity_plan(_m("google", "google/gemini-3.5-flash"), "USER")
+
+
+def test_grok_plan_asks_for_json_in_the_prompt_and_reads_it_back(monkeypatch):
+    monkeypatch.setenv("XAI_API_KEY", "xai-k")
+    seen = _fake_cli(monkeypatch, "```json\n" + json.dumps(_ENVELOPE) + "\n```")
+
+    fields, usage, _ = P._call_grok_plan(_m("xai", "x-ai/grok-4.5"), "USER")
+
+    assert [(f.field, f.value) for f in fields] == [("currency", "USD")]
+    assert usage == {"in": 0, "out": 0, "reasoning": 0}
+    assert _flag(seen["args"], "-p") == P.SYSTEM + "\n\nUSER\n\n" + P._SCHEMA_HINT
+    assert _flag(seen["args"], "-m") == "grok-4.5"
+    assert _flag(seen["args"], "--sandbox") == "read-only"
+    assert "XAI_API_KEY" not in seen["env"]
+
+
+def test_grok_plan_raises_the_clis_own_error(monkeypatch):
+    _fake_cli(monkeypatch, "", returncode=1)
+    with pytest.raises(RuntimeError, match="cli stderr"):
+        P._call_grok_plan(_m("xai", "x-ai/grok-4.5"), "USER")

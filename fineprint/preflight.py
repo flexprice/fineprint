@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 
 from fineprint.config import all_models
-from fineprint.providers import _DIRECT_LABS, _api_model, route_for
+from fineprint.providers import _DIRECT_LABS, PLAN_LABS, _api_model, route_for
 
 _CATALOGUE = {
     "openrouter": ("https://openrouter.ai/api/v1/models", "OPENROUTER_API_KEY"),
@@ -28,6 +28,8 @@ _CATALOGUE = {
 def _ids(route: str) -> set[str] | None:
     """Model ids a route serves. None means we could not ask (no key / endpoint unreachable) —
     reported as UNKNOWN rather than silently treated as 'model missing'."""
+    if route not in _CATALOGUE:
+        return None
     url, env = _CATALOGUE[route]
     key = os.environ.get(env, "").strip()
     req = urllib.request.Request(url)
@@ -59,7 +61,7 @@ def check(models: list[dict], direct: bool = False) -> list[dict]:
     for m in models:
         route = route_for(m, direct)
         if route not in catalogues:
-            catalogues[route] = _ids(route)
+            catalogues[route] = _ids(PLAN_LABS.get(route, route))
         wire, known = _api_model(m, route), catalogues[route]
         status = "UNKNOWN" if known is None else ("ok" if wire in known else "MISSING")
         out.append({"id": m["id"], "route": route, "wire": wire, "status": status})
@@ -79,6 +81,7 @@ def main() -> None:
 
     if args.direct:
         have = [b for b, (env, _) in _DIRECT_LABS.items() if os.environ.get(env, "").strip()]
+        have += [plan for plan, lab in PLAN_LABS.items() if route_for({"brand": lab}, True) == plan]
         print(f"direct keys present: {', '.join(have) or 'none'}\n")
     by_route: dict[str, list[dict]] = {}
     for r in rows:

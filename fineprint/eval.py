@@ -136,5 +136,7 @@ if __name__ == "__main__":
     ap.add_argument("--workers", type=int, default=MAX_WORKERS, help=f"concurrency (default {MAX_WORKERS})")
     ap.add_argument("--no-publish", action="store_true", help="score only; don't rewrite the site data")
     ap.add_argument("--dump", action="store_true", help="also write per-field audit tables to results/audit/ (private)")
+    ap.add_argument("--direct", action="store_true",
+                    help="bill first-party labs on your own keys or Claude plan instead of OpenRouter")
     a = ap.parse_args()
-    evaluate(a.model, runs=a.runs, workers=a.workers, publish=not a.no_publish, dump=a.dump)
+    evaluate(a.model, runs=a.runs, workers=a.workers, publish=not a.no_publish, dump=a.dump, direct=a.direct)
