@@ -9,6 +9,7 @@ model that would reject them. Run modules from the repo root so ``pipeline`` / `
 import json
 import os
 import re
+import subprocess
 import time
 import urllib.request
 
@@ -62,6 +63,9 @@ def route_for(model: dict, direct: bool = False) -> str:
     than failing every call for that model."""
     if not direct:
         return "openrouter"
+    # A Claude plan token (`claude setup-token`) beats an Anthropic API key: the plan is prepaid.
+    if model.get("brand") == "anthropic" and os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip():
+        return "claude_plan"
     env = _DIRECT_LABS.get(model.get("brand"), (None, None))[0]
     return model["brand"] if env and os.environ.get(env, "").strip() else "openrouter"
 
@@ -113,7 +117,7 @@ def _api_model(model: dict, route: str = "openrouter") -> str:
     for that model — verified against both live catalogues, which is also why OpenAI and Gemini are
     left alone: they serve the dotted names as-is.
     """
-    if route == "anthropic":
+    if route in ("anthropic", "claude_plan"):
         return model["id"].replace(".", "-")
     if route != "openrouter":
         return model["id"]
@@ -180,6 +184,35 @@ def _plan_attempts(base: dict, user: str, caps: set[str] | None) -> list[dict]:
     return attempts
 
 
+def _call_claude_plan(model: dict, user: str):
+    """One extraction on a Claude subscription through the ``claude`` CLI, the only client Anthropic
+    takes a ``claude setup-token`` token from. The CLI enforces the strict schema itself, so there is
+    no fallback ladder. Same (fields, usage, latency) shape as ``call``."""
+    args = ["claude", "-p", "--output-format", "json", "--model", _api_model(model, "claude_plan"),
+            "--tools", "", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config",
+            "--disable-slash-commands", "--system-prompt", SYSTEM,
+            "--json-schema", json.dumps(_SCHEMA["schema"])]
+    if model.get("effort"):
+        args += ["--effort", model["effort"]]
+    # An API key in the environment would win over the plan token and bill the key instead.
+    env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+    t = time.time()
+    proc = subprocess.run(args, input=user, capture_output=True, text=True, timeout=360, env=env)
+    latency = time.time() - t
+    out = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    if proc.returncode or out.get("is_error") or not out.get("structured_output"):
+        raise RuntimeError(f"claude plan: {out.get('result') or proc.stderr.strip()[:500]}")
+    fields = [FieldEnvelope(**{k: f.get(k) for k in _FIELD_KEYS})
+              for f in out["structured_output"].get("fields", [])]
+    if not fields:
+        raise ValueError("no fields returned")
+    u = out["usage"]
+    usage = {"in": u["input_tokens"] + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0),
+             "out": u["output_tokens"],
+             "reasoning": u.get("output_tokens_details", {}).get("thinking_tokens", 0)}
+    return fields, usage, latency
+
+
 def call(model: dict, user: str, direct: bool = False):
     """Run one extraction. Returns (fields, usage_dict, latency_s).
 
@@ -190,6 +223,8 @@ def call(model: dict, user: str, direct: bool = False):
     default everywhere, including the watch loop — routes through OpenRouter.
     """
     route = route_for(model, direct)
+    if route == "claude_plan":
+        return _call_claude_plan(model, user)
     client = _client(route)
     caps = supported_params(model)
     base = dict(model=_api_model(model, route),

@@ -125,6 +125,13 @@ python -m fineprint.eval qwen/qwen3.8-max --runs 3  # override runs/contract
 python -m fineprint.eval moonshotai/kimi-k3 --dump  # + write the per-field audit trail
 ```
 
+**Claude on your own Claude Pro/Max plan** (no OpenRouter spend; needs the `claude` CLI):
+
+```bash
+claude setup-token                                  # put the token in .env as CLAUDE_CODE_OAUTH_TOKEN
+python -m fineprint.eval claude-sonnet-5 --direct --no-publish
+```
+
 **Run the whole curated catalog, or the web app:**
 
 ```bash
