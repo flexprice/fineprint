@@ -9,8 +9,12 @@ model that would reject them. Run modules from the repo root so ``pipeline`` / `
 import json
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 import urllib.request
+from pathlib import Path
 
 from openai import OpenAI
 
@@ -55,6 +59,9 @@ _DIRECT_LABS = {
     "google":    ("GEMINI_API_KEY",    "https://generativelanguage.googleapis.com/v1beta/openai/"),
 }
 
+# Subscription routes and the lab whose catalogue and model names each one uses.
+PLAN_LABS = {"claude_plan": "anthropic", "codex_plan": "openai", "antigravity_plan": "google"}
+
 
 def route_for(model: dict, direct: bool = False) -> str:
     """Which API this model should be called through. OpenRouter unless the caller explicitly asks
@@ -62,7 +69,18 @@ def route_for(model: dict, direct: bool = False) -> str:
     than failing every call for that model."""
     if not direct:
         return "openrouter"
-    env = _DIRECT_LABS.get(model.get("brand"), (None, None))[0]
+    # A signed-in subscription CLI beats the lab's API key: the plan is prepaid.
+    brand = model.get("brand")
+    if brand == "anthropic" and os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip():
+        return "claude_plan"
+    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    if brand == "openai" and shutil.which("codex") and (codex_home / "auth.json").exists():
+        return "codex_plan"
+    # shortcut: agy keeps its sign-in in the OS keyring, so only the binary is checked; an agy never
+    # signed in fails each call with "authentication required" instead of falling back.
+    if brand == "google" and shutil.which("agy"):
+        return "antigravity_plan"
+    env = _DIRECT_LABS.get(brand, (None, None))[0]
     return model["brand"] if env and os.environ.get(env, "").strip() else "openrouter"
 
 
@@ -113,7 +131,7 @@ def _api_model(model: dict, route: str = "openrouter") -> str:
     for that model — verified against both live catalogues, which is also why OpenAI and Gemini are
     left alone: they serve the dotted names as-is.
     """
-    if route == "anthropic":
+    if route in ("anthropic", "claude_plan"):
         return model["id"].replace(".", "-")
     if route != "openrouter":
         return model["id"]
@@ -180,6 +198,91 @@ def _plan_attempts(base: dict, user: str, caps: set[str] | None) -> list[dict]:
     return attempts
 
 
+def _call_claude_plan(model: dict, user: str):
+    """One extraction on a Claude subscription through the ``claude`` CLI, the only client Anthropic
+    takes a ``claude setup-token`` token from. The CLI enforces the strict schema itself, so there is
+    no fallback ladder. Same (fields, usage, latency) shape as ``call``."""
+    args = ["claude", "-p", "--output-format", "json", "--model", _api_model(model, "claude_plan"),
+            "--tools", "", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config",
+            "--disable-slash-commands", "--system-prompt", SYSTEM,
+            "--json-schema", json.dumps(_SCHEMA["schema"])]
+    if model.get("effort"):
+        args += ["--effort", model["effort"]]
+    # An API key in the environment would win over the plan token and bill the key instead.
+    env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+    t = time.time()
+    proc = subprocess.run(args, input=user, capture_output=True, text=True, timeout=360, env=env)
+    latency = time.time() - t
+    out = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    if proc.returncode or out.get("is_error") or not out.get("structured_output"):
+        raise RuntimeError(f"claude plan: {out.get('result') or proc.stderr.strip()[:500]}")
+    u = out["usage"]
+    usage = {"in": u["input_tokens"] + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0),
+             "out": u["output_tokens"],
+             "reasoning": u.get("output_tokens_details", {}).get("thinking_tokens", 0)}
+    return _envelopes(out["structured_output"]), usage, latency
+
+
+def _call_codex_plan(model: dict, user: str):
+    """One extraction on a ChatGPT subscription through ``codex exec``, signed in with ``codex login``.
+    Codex has no system-prompt override, so the system prompt leads the user prompt. Built from the
+    Codex docs, untested against a live login."""
+    with tempfile.TemporaryDirectory() as tmp:
+        schema, last = Path(tmp, "schema.json"), Path(tmp, "last.json")
+        schema.write_text(json.dumps(_SCHEMA["schema"]))
+        args = ["codex", "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only",
+                "-m", _api_model(model, "codex_plan"), "--output-schema", str(schema), "-o", str(last)]
+        if model.get("effort"):
+            args += ["-c", f"model_reasoning_effort={model['effort']}"]
+        # An API key in the environment could bill the key instead of the ChatGPT plan.
+        env = {k: v for k, v in os.environ.items() if k not in ("OPENAI_API_KEY", "CODEX_API_KEY")}
+        t = time.time()
+        proc = subprocess.run(args + ["-"], input=SYSTEM + "\n\n" + user, capture_output=True, text=True,
+                              timeout=360, env=env, cwd=tmp)
+        latency = time.time() - t
+        events = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("{")]
+        done = next((e for e in reversed(events) if e.get("type") == "turn.completed"), None)
+        if proc.returncode or done is None or not last.exists():
+            failed = next((e for e in reversed(events) if e.get("type") in ("turn.failed", "error")), {})
+            raise RuntimeError(f"codex plan: {failed or proc.stderr.strip()[:500]}")
+        data = _extract_json(last.read_text())
+    u = done["usage"]
+    usage = {"in": u["input_tokens"], "out": u["output_tokens"], "reasoning": u.get("reasoning_output_tokens", 0)}
+    return _envelopes(data), usage, latency
+
+
+def _call_antigravity_plan(model: dict, user: str):
+    """One extraction on a Google AI subscription through ``agy -p``, signed in by one interactive
+    ``agy`` session. Google's terms allow its headless mode from another tool, never its tokens
+    directly. Built from the Antigravity docs, untested against a live login."""
+    # shortcut: the prompt rides in argv, which Linux caps at 128 KB per argument; move it to stdin
+    # once agy documents reading the prompt from there.
+    args = ["agy", "-p", SYSTEM + "\n\n" + user, "--output-format", "json",
+            "--json-schema", json.dumps(_SCHEMA["schema"]), "--model", _api_model(model, "antigravity_plan")]
+    if model.get("effort"):
+        args += ["--effort", model["effort"]]
+    t = time.time()
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=360)
+    latency = time.time() - t
+    out = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    if proc.returncode or out.get("status") != "SUCCESS" or not out.get("structured_output"):
+        raise RuntimeError(f"antigravity plan: {out.get('error') or proc.stderr.strip()[:500]}")
+    u = out["usage"]
+    usage = {"in": u["input_tokens"], "out": u["output_tokens"], "reasoning": u.get("thinking_tokens", 0)}
+    return _envelopes(out["structured_output"]), usage, latency
+
+
+def _envelopes(data: dict) -> list:
+    fields = [FieldEnvelope(**{k: f.get(k) for k in _FIELD_KEYS}) for f in data.get("fields", [])]
+    if not fields:
+        raise ValueError("no fields returned")
+    return fields
+
+
+_PLAN_CALLS = {"claude_plan": _call_claude_plan, "codex_plan": _call_codex_plan,
+               "antigravity_plan": _call_antigravity_plan}
+
+
 def call(model: dict, user: str, direct: bool = False):
     """Run one extraction. Returns (fields, usage_dict, latency_s).
 
@@ -190,6 +293,8 @@ def call(model: dict, user: str, direct: bool = False):
     default everywhere, including the watch loop — routes through OpenRouter.
     """
     route = route_for(model, direct)
+    if route in _PLAN_CALLS:
+        return _PLAN_CALLS[route](model, user)
     client = _client(route)
     caps = supported_params(model)
     base = dict(model=_api_model(model, route),
